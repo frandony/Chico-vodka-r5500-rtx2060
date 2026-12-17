@@ -1,0 +1,657 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index b1b7384..fc95e8d 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -247,9 +247,33 @@ enum Console {
+     SeriesS,
+ }
+ 
++/// Profile-guided optimisation, the gathering build only (`--cfg larp_pgo_gen`
++/// with `-Cprofile-generate`): the counters go to one file per run, written
++/// again every minute (a run that is ended by force still leaves them).
++#[cfg(larp_pgo_gen)]
++fn pgo_writer() {
++    unsafe extern "C" {
++        fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
++        fn __llvm_profile_write_file() -> i32;
++    }
++    // SAFETY: a NUL-terminated name, copied by the runtime.
++    unsafe { __llvm_profile_set_filename(c"D:\\devtools\\pgo\\raw\\vodka-%p.profraw".as_ptr()) };
++    std::thread::Builder::new()
++        .name("larp-pgo".into())
++        .spawn(|| loop {
++            std::thread::sleep(std::time::Duration::from_secs(60));
++            // SAFETY: the runtime's own writer, safe beside running code.
++            let r = unsafe { __llvm_profile_write_file() };
++            tracing::info!(r, "pgo: counters written");
++        })
++        .ok();
++}
++
+ fn main() -> Result<()> {
+     #[cfg(windows)]
+     tune_allocator();
++    #[cfg(larp_pgo_gen)]
++    pgo_writer();
+     larp_core::logging::init();
+     struct LogFlushGuard;
+     impl Drop for LogFlushGuard {
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 5946e35..ab7ba18 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -262,7 +262,33 @@ pub fn texture_drop() -> u32 {
+ /// (LarpCity PR #5691.)
+ pub fn band_drop(band: u32) -> u32 {
+     BAND_CALLS.fetch_add(1, Relaxed);
+-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
++    let base = by_distance().map_or_else(texture_drop, |table| table[band.min(3) as usize]);
++    base.max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
++}
++
++/// `LARP_BAND_DROP=far,far,middle,near` (four numbers, bands 0 to 3, each
++/// 0 to [`MOST_TEXTURE_DROP`]): the levels taken off by distance in place of
++/// the menu's texture detail, which takes the same levels off at every
++/// distance, the textures in front of the camera included. With `2,2,1,0`
++/// a 6 GB card keeps what is near whole and spends less on what is far,
++/// where the title's own band already asks for coarser levels; the
++/// streaming pressure still thins by distance past that when the card fills.
++fn by_distance() -> Option<[u32; 4]> {
++    static TABLE: std::sync::OnceLock<Option<[u32; 4]>> = std::sync::OnceLock::new();
++    *TABLE.get_or_init(|| {
++        let text = std::env::var("LARP_BAND_DROP").ok()?;
++        let parts: Vec<u32> = text.split(',').filter_map(|p| p.trim().parse::<u32>().ok()).collect();
++        let table: [u32; 4] = parts.try_into().ok()?;
++        let table = table.map(|d| d.min(MOST_TEXTURE_DROP));
++        tracing::info!(
++            far = table[0],
++            far_middle = table[1],
++            middle = table[2],
++            near = table[3],
++            "card memory: streamed textures thinned by distance in place of the texture detail (LARP_BAND_DROP)"
++        );
++        Some(table)
++    })
+ }
+ 
+ /// Bands chosen since the start, for the pressure's periodic line.
+@@ -473,7 +499,7 @@ pub(crate) fn pressure_tick(frame: u64) {
+     let refused = delta.budget.saturating_add(delta.space);
+     // Without a usable budget, keep the pool size and count real refusals.
+     let next_budget = pressure_figures(card)
+-        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
++        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), f.budget, delta.budget));
+     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
+     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+     let shortage = shortage(refused, delta.space, budget, next_budget);
+@@ -560,8 +586,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
+     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
+     #[cfg(not(windows))]
+     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
++    let copies = {
++        let [windows, card, twins] = crate::shadow::copies_mb();
++        let [owned, owned_heaps, shared, shared_heaps] = crate::ownedslab::counts_mb();
++        format!("windows {windows}, card {card}+{twins}, owned {owned}/{owned_heaps}, shared {shared}/{shared_heaps}")
++    };
+     tracing::info!(
+         pools = %pools,
++        copies = %copies,
+         ram_mb,
+         committed_mb,
+         pc_ram_free_mb,
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index e13ecb6..c95003a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -72,6 +72,26 @@ type DsvKey = (usize, Option<[u32; 6]>);
+ 
+ /// Deterministic key for a `D3D12_RENDER_TARGET_VIEW_DESC`, reading only the
+ /// active union member for its `ViewDimension` (zero uninitialized padding).
++/// The runtime's background shader work as `LARP_BACKGROUND_WORK` asks:
++/// `off` (no background compiles by the driver), `noprofile` (no profiling
++/// by the system), anything else or unset: as the runtime has it.
++fn background_work_mode<T: Interface>(device: &T) {
++    let asked = std::env::var("LARP_BACKGROUND_WORK").unwrap_or_default().trim().to_ascii_lowercase();
++    let mode = match asked.as_str() {
++        "off" => D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
++        "noprofile" => D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
++        _ => return,
++    };
++    let result = device.cast::<ID3D12Device6>().and_then(|d6| {
++        // SAFETY: a live device; no event, no answer asked for.
++        unsafe { d6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
++    });
++    match result {
++        Ok(()) => tracing::info!(mode = asked.as_str(), "host device: the runtime's background shader work set (LARP_BACKGROUND_WORK)"),
++        Err(e) => tracing::warn!(mode = asked.as_str(), error = %e, "host device: the runtime refused the background shader work mode (LARP_BACKGROUND_WORK)"),
++    }
++}
++
+ fn rtv_desc_key(d: &D3D12_RENDER_TARGET_VIEW_DESC) -> Option<[u32; 6]> {
+     let fmt = d.Format.0 as u32;
+     let dim = d.ViewDimension.0 as u32;
+@@ -2526,6 +2546,11 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
+         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
+         // moment they stopped (one run), but whether
+         // the card is slower with the shaders it then keeps is not known.
++        // `LARP_BACKGROUND_WORK=off` stops it (`noprofile`: only the
++        // system's profiling): on a 6-core CPU those threads took some 2 of
++        // its 12 logical processors during play while the card waited on
++        // nothing, so the CPU set the pace.
++        background_work_mode(&device);
+         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
+         // cross-lane code stays in 32-lane halves translated for waves of 32
+         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+@@ -12617,9 +12642,32 @@ impl Drop for HostList {
+     fn drop(&mut self) {
+         self.finish_pending_close();
+         return_card_constants(&self.card_constants);
++        if let Some(Some(buffer)) = self.card_budget.take() {
++            give_card_budget(buffer);
++        }
+     }
+ }
+ 
++/// The card's copies of indirect budgets of host lists that were dropped
++/// (a list that never ran, or one given back over the idle lists' limit:
++/// either way the card is done with it), for the next list to take instead
++/// of making one: each is an allocation of the graphics kernel's own, and
++/// one profile of a drive had the list threads 11% of their samples making
++/// them (`CreateCommittedResource`, its wait for the card included).
++static CARD_BUDGET_SPARE: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
++const CARD_BUDGET_SPARE_MOST: usize = 4096;
++
++fn give_card_budget(buffer: ID3D12Resource) {
++    let mut spare = CARD_BUDGET_SPARE.lock().unwrap_or_else(|e| e.into_inner());
++    if spare.len() < CARD_BUDGET_SPARE_MOST {
++        spare.push(buffer);
++        return;
++    }
++    drop(spare);
++    // Over the limit: released here, outside the lock.
++    drop(buffer);
++}
++
+ impl HostList {
+     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
+     #[cfg(feature = "diagnostics")]
+@@ -14166,6 +14214,9 @@ impl HostList {
+     /// a card of its own each of them crosses the bus.
+     fn make_card_budget(&self) -> Option<ID3D12Resource> {
+         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
++        if let Some(buffer) = CARD_BUDGET_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
++            return Some(buffer);
++        }
+         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+         name(&buffer, || "indirect budget".to_owned());
+         Some(buffer)
+diff --git a/crates/larp-gpu/src/hostmem.rs b/crates/larp-gpu/src/hostmem.rs
+index b3d6572..0b46458 100644
+--- a/crates/larp-gpu/src/hostmem.rs
++++ b/crates/larp-gpu/src/hostmem.rs
+@@ -234,6 +234,9 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
+     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
+     // Counted first: the host may release the tag at once on a refusal.
+     add(pool, place, bytes);
++    if place == Place::Card {
++        residency_priority(object, pool);
++    }
+     // SAFETY: a plain call on a live object; the host takes a reference of
+     // its own and releases it when it destroys the object.
+     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
+@@ -244,6 +247,91 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
+     }
+ }
+ 
++/// The residency priority each pool's objects on the card are given, from
++/// `LARP_RESIDENCY_PRIO` (a list of `pool=priority`, pool by its short name:
++/// streamed, textures, copies, fedheap, geometry, raytracing, bind,
++/// framegen, sharpen, rr, upload, readback, diagnostics, aliaspool; priority
++/// minimum, low, normal, high or maximum). Unset: none is given, as before.
++///
++/// On a card whose budget the run passes (a 6 GB card), the system moves
++/// what it must to the PC's memory by these priorities: the title's render
++/// targets moved there cost the card ~100 ms a frame (see
++/// `crate::poolheap`'s alias pool, kept high for that reason), while copies
++/// of title memory moved there cost reads over the bus only.
++fn residency_priorities() -> &'static [Option<D3D12_RESIDENCY_PRIORITY>; N] {
++    static PRIO: OnceLock<[Option<D3D12_RESIDENCY_PRIORITY>; N]> = OnceLock::new();
++    PRIO.get_or_init(|| {
++        let mut out = [None; N];
++        let Ok(spec) = std::env::var("LARP_RESIDENCY_PRIO") else { return out };
++        for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
++            let Some((name, level)) = item.split_once('=') else {
++                tracing::warn!(item, "LARP_RESIDENCY_PRIO: expected pool=priority; ignored");
++                continue;
++            };
++            let pool = match name.trim().to_ascii_lowercase().as_str() {
++                "streamed" => Pool::Streamed,
++                "textures" => Pool::Textures,
++                "copies" => Pool::Copies,
++                "fedheap" => Pool::FedHeap,
++                "geometry" => Pool::Geometry,
++                "raytracing" | "rt" => Pool::RayTracing,
++                "bind" => Pool::Bind,
++                "framegen" | "fg" => Pool::FrameGen,
++                "sharpen" => Pool::Sharpen,
++                "rr" => Pool::RayReconstruction,
++                "upload" => Pool::Upload,
++                "readback" => Pool::ReadBack,
++                "diagnostics" => Pool::Diagnostics,
++                "aliaspool" => Pool::AliasPool,
++                other => {
++                    tracing::warn!(pool = other, "LARP_RESIDENCY_PRIO: unknown pool; ignored");
++                    continue;
++                }
++            };
++            let prio = match level.trim().to_ascii_lowercase().as_str() {
++                "minimum" | "min" => D3D12_RESIDENCY_PRIORITY_MINIMUM,
++                "low" => D3D12_RESIDENCY_PRIORITY_LOW,
++                "normal" => D3D12_RESIDENCY_PRIORITY_NORMAL,
++                "high" => D3D12_RESIDENCY_PRIORITY_HIGH,
++                "maximum" | "max" => D3D12_RESIDENCY_PRIORITY_MAXIMUM,
++                other => {
++                    tracing::warn!(priority = other, "LARP_RESIDENCY_PRIO: unknown priority; ignored");
++                    continue;
++                }
++            };
++            out[pool as usize] = Some(prio);
++        }
++        let set: Vec<String> = POOLS
++            .iter()
++            .filter_map(|&p| out[p as usize].map(|v| format!("{}={:#x}", p.name(), v.0)))
++            .collect();
++        tracing::info!(priorities = %set.join(", "), "memory account: residency priorities on the card by pool (LARP_RESIDENCY_PRIO)");
++        out
++    })
++}
++
++/// Objects given a residency priority by [`residency_priority`], and calls
++/// the host refused.
++pub(crate) static PRIORITIZED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// Gives `object`, on the card for `pool`, its pool's residency priority
++/// ([`residency_priorities`]), if one is set.
++fn residency_priority(object: &ID3D12Object, pool: Pool) {
++    let Some(prio) = residency_priorities()[pool as usize] else { return };
++    static DEVICE1: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
++    let Some(dev1) = DEVICE1.get_or_init(|| crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok())) else {
++        return;
++    };
++    let Ok(pageable) = object.cast::<ID3D12Pageable>() else { return };
++    let objects = [Some(pageable)];
++    let priorities = [prio];
++    // SAFETY: one live pageable object and its priority, as the call asks.
++    match unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
++        Ok(()) => PRIORITIZED[0].fetch_add(1, Ordering::Relaxed),
++        Err(_) => PRIORITIZED[1].fetch_add(1, Ordering::Relaxed),
++    };
++}
++
+ /// A counted object's pool, place and bytes: private data of the object, a
+ /// minimal COM object (its first field the table of `IUnknown`'s three
+ /// methods) whose last release takes the bytes out.
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 111ef02..8ca856c 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -93,11 +93,45 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+ /// Whether one more heap may be made for a copy of `size` bytes, with
+ /// `live` bytes of copies alive and `kept` bytes of heaps kept.
+ fn may_grow(live: u64, kept: u64, size: u64) -> bool {
++    let (percent, slack) = bound();
+     kept.saturating_add(HEAP)
+         <= live
+             .saturating_add(size)
+-            .saturating_mul(2)
+-            .saturating_add(SLACK)
++            .saturating_mul(percent)
++            / 100
++            + slack
++}
++
++/// The heaps kept's bound: a percentage of the copies alive and a slack
++/// (`LARP_COPY_SLAB_BOUND=percent,slack_mb`; by default twice and
++/// [`SLACK`]). A tighter bound keeps fewer bytes of copies gone in the
++/// card's memory, and commits more copies on their own past it.
++fn bound() -> (u64, u64) {
++    static BOUND: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
++    *BOUND.get_or_init(|| {
++        let asked = std::env::var("LARP_COPY_SLAB_BOUND").ok().and_then(|v| {
++            let mut it = v.split(',').map(|x| x.trim().parse::<u64>().ok());
++            Some((it.next()??.clamp(100, 400), it.next().flatten().unwrap_or(64).min(1024) << 20))
++        });
++        match asked {
++            Some((percent, slack)) => {
++                tracing::info!(percent, slack_mb = slack >> 20, "host copies: heaps kept within this share of the copies alive and slack (LARP_COPY_SLAB_BOUND)");
++                (percent, slack)
++            }
++            None => (200, SLACK),
++        }
++    })
++}
++
++/// Megabytes of copies alive and of heaps kept, for the owned copies and
++/// the shared buffers' copies (the card memory summary).
++pub(crate) fn counts_mb() -> [u64; 4] {
++    [
++        COUNTS.live.load(Relaxed) >> 20,
++        COUNTS.kept.load(Relaxed) >> 20,
++        SHARED_COUNTS.live.load(Relaxed) >> 20,
++        SHARED_COUNTS.kept.load(Relaxed) >> 20,
++    ]
+ }
+ 
+ /// The heap placed in now, and its next free offset.
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 064cff1..a99a685 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -1968,7 +1968,7 @@ fn elastic_next(
+ /// One frame's step of the elastic budget (comment above), with the card's
+ /// use, the free space in the texture heaps and the target: the new budget
+ /// if it moved.
+-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> Option<u64> {
++pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, card_budget: u64, refused: u64) -> Option<u64> {
+     let base = ELASTIC_BASE.load(Relaxed);
+     if base == 0 || ARENA.arena().1 == 0 {
+         return None;
+@@ -1980,7 +1980,41 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
+         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
+     };
+     let most = ELASTIC_MOST.load(Relaxed);
+-    let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
++    let cap = pool_cap().map(|cap| {
++        let starved = if refused > 0 {
++            CAP_STARVED.fetch_add(1, Relaxed) + 1
++        } else {
++            CAP_STARVED.store(0, Relaxed);
++            0
++        };
++        let now = match CAP_NOW.load(Relaxed) {
++            0 => cap,
++            now => now,
++        };
++        let over = if card.saturating_sub(room) > card_budget {
++            CAP_OVER.fetch_add(1, Relaxed) + 1
++        } else {
++            CAP_OVER.store(0, Relaxed);
++            0
++        };
++        let next = adapt_cap(now, cap, base, starved, calm, over);
++        if next != now {
++            CAP_NOW.store(next, Relaxed);
++            if next < now && over > 0 {
++                CAP_OVER.store(0, Relaxed);
++            }
++            if next > now {
++                CAP_STARVED.store(0, Relaxed);
++                static SAID: std::sync::Once = std::sync::Once::new();
++                SAID.call_once(|| tracing::info!(cap_mb = next >> 20, "streamed memory: the title is refused frame after frame, the pool cap rises (LARP_STREAM_POOL_MB)"));
++            }
++        }
++        next
++    });
++    let next = |used, budget| {
++        let next = elastic_next(budget, base, most, used, refused, calm, card, room, target);
++        cap.map_or(next, |cap| capped_next(next, base, cap, used, card.saturating_sub(room), target, refused))
++    };
+     let (used, budget) = title_use();
+     if next(used, budget) == budget {
+         return None;
+@@ -1988,6 +2022,77 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
+     apply_elastic_step(&Locked::take(), next)
+ }
+ 
++/// The most the title's pool budget is while the card is past its target
++/// (`LARP_STREAM_POOL_MB`, 1024 to 4096; unset: no cap). The title sizes its
++/// streamed pool for a console's memory (3977 MB on Series S) and keeps what
++/// it streamed until that pool is near full, so on a small card its use, and
++/// the card's, grows through a long session. Capped, it lets old scenes go
++/// to take new ones, as it does at its own budget.
++fn pool_cap() -> Option<u64> {
++    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
++    *CAP.get_or_init(|| {
++        let mb = std::env::var("LARP_STREAM_POOL_MB").ok()?.trim().parse::<u64>().ok()?.clamp(1024, 4096);
++        tracing::info!(mb, "streamed memory: the title's pool budget held at most this while the card is past its target (LARP_STREAM_POOL_MB)");
++        Some(mb << 20)
++    })
++}
++
++/// The cap in force (0: not yet set: the configured one), and frames in a
++/// row the title was refused.
++static CAP_NOW: AtomicU64 = AtomicU64::new(0);
++static CAP_STARVED: AtomicU64 = AtomicU64::new(0);
++/// Frames in a row the card's use (less the free heap room) was past its
++/// budget, where the system starts moving memory out to the PC's.
++static CAP_OVER: AtomicU64 = AtomicU64::new(0);
++/// Frames in a row with refusals after which the cap rises a step: what the
++/// title needs now does not fit, and it would retry its loads without end,
++/// roads, signs and lighting left out (`crate::cardmem` `Pressure`, #3080).
++const CAP_STARVE_FRAMES: u64 = 8;
++/// Frames in a row past the card's budget after which the cap falls a step.
++const CAP_OVER_FRAMES: u64 = 20;
++
++/// The cap's next value: down a step toward the configured `cap` after
++/// [`CAP_OVER_FRAMES`] frames past the card's budget (paging costs more than
++/// a refused load); else up a step (to the title's own at most) after
++/// [`CAP_STARVE_FRAMES`] frames refused in a row while within the budget;
++/// down a step every [`ELASTIC_CALM`] calm frames.
++fn adapt_cap(now: u64, cap: u64, base: u64, starved: u64, calm: u64, over: u64) -> u64 {
++    if over >= CAP_OVER_FRAMES {
++        return now.saturating_sub(ELASTIC_STEP).max(cap);
++    }
++    if starved >= CAP_STARVE_FRAMES && over == 0 {
++        return (now + ELASTIC_STEP).min(base.max(cap));
++    }
++    if calm > 0 && calm % ELASTIC_CALM == 0 && now > cap {
++        return now.saturating_sub(ELASTIC_STEP).max(cap);
++    }
++    now
++}
++
++/// [`pool_cap`] over the elastic budget's `next`: past the target, at most
++/// the cap, never under the pool's use (rounded up to a step: a budget under
++/// the use has the title retry and shed slowly), and up a step toward the cap
++/// while refused; with a clear margin under the target, back toward the
++/// title's own a step a frame.
++fn capped_next(next: u64, base: u64, cap: u64, used: u64, card: u64, target: u64, refused: u64) -> u64 {
++    let floor = used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP;
++    if card > target {
++        if next > cap {
++            static SAID: std::sync::Once = std::sync::Once::new();
++            SAID.call_once(|| tracing::info!(cap_mb = cap >> 20, used_mb = used >> 20, "streamed memory: the card is past its target, the title's pool budget capped (LARP_STREAM_POOL_MB)"));
++            return cap.max(floor).min(next);
++        }
++        if refused > 0 && next < cap {
++            return (next + ELASTIC_STEP).min(cap);
++        }
++        return next;
++    }
++    if next < base && card + 8 * ELASTIC_STEP <= target {
++        return (next + ELASTIC_STEP).min(base);
++    }
++    next
++}
++
+ // The unlocked sample only avoids taking the lock on steady frames.
+ // An allocation can have used the last step while this thread waited.
+ fn apply_elastic_step(l: &Locked<'_>, step: impl FnOnce(u64, u64) -> u64) -> Option<u64> {
+@@ -2168,6 +2273,34 @@ mod tests {
+         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
+         // At the lowered budget nothing goes lower.
+         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
++
++        // The cap: past the target the budget falls to the cap, never under the use;
++        // with room it climbs back a step a frame, never past the title's own.
++        let (own, cap) = (3977 * MB, 2400 * MB);
++        assert_eq!(capped_next(own, own, cap, 2000 * MB, target + MB, target, 0), cap);
++        assert_eq!(capped_next(own, own, cap, 2900 * MB, target + MB, target, 0), 2912 * MB);
++        assert_eq!(capped_next(cap, own, cap, 2000 * MB, target - 512 * MB, target, 0), cap + ELASTIC_STEP);
++        assert_eq!(capped_next(own, own, cap, 2000 * MB, target - 512 * MB, target, 0), own);
++        assert_eq!(capped_next(cap, own, cap, 2000 * MB, target - MB, target, 0), cap);
++        // Past the target and refused under a risen cap: up a step toward it, never past.
++        let risen = cap + 2 * ELASTIC_STEP;
++        assert_eq!(capped_next(cap, own, risen, cap, target + MB, target, 5), cap + ELASTIC_STEP);
++        assert_eq!(capped_next(risen, own, risen, risen, target + MB, target, 5), risen);
++        assert_eq!(capped_next(cap, own, risen, cap, target + MB, target, 0), cap);
++
++        // The cap rises after frames refused in a row, to the title's own at most,
++        // and falls back a step per calm.
++        assert_eq!(adapt_cap(cap, cap, own, CAP_STARVE_FRAMES - 1, 0, 0), cap);
++        assert_eq!(adapt_cap(cap, cap, own, CAP_STARVE_FRAMES, 0, 0), cap + ELASTIC_STEP);
++        assert_eq!(adapt_cap(own, cap, own, CAP_STARVE_FRAMES, 0, 0), own);
++        assert_eq!(adapt_cap(risen, cap, own, 0, ELASTIC_CALM - 1, 0), risen);
++        assert_eq!(adapt_cap(risen, cap, own, 0, ELASTIC_CALM, 0), risen - ELASTIC_STEP);
++        assert_eq!(adapt_cap(cap, cap, own, 0, 2 * ELASTIC_CALM, 0), cap);
++        // Past the card's budget: no rise however refused, and down after a while.
++        assert_eq!(adapt_cap(cap, cap, own, CAP_STARVE_FRAMES, 0, 1), cap);
++        assert_eq!(adapt_cap(risen, cap, own, CAP_STARVE_FRAMES, 0, CAP_OVER_FRAMES - 1), risen);
++        assert_eq!(adapt_cap(risen, cap, own, CAP_STARVE_FRAMES, 0, CAP_OVER_FRAMES), risen - ELASTIC_STEP);
++        assert_eq!(adapt_cap(cap, cap, own, 0, 0, CAP_OVER_FRAMES), cap);
+     }
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 3194414..dbd7567 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -276,6 +276,20 @@ const CARD_LEAST: u64 = 1 << 20;
+ /// counted: a copy shaders write takes its size twice).
+ const CARD_MOST: u64 = 1024 << 20;
+ 
++/// [`CARD_MOST`], or `LARP_CARD_COPIES_MB` where set (0 keeps every copy in
++/// the PC's memory): on a 6 GB card the copies took up to 1.2 GB of a
++/// 5 GB budget the run then passed by as much.
++fn card_most() -> u64 {
++    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| match std::env::var("LARP_CARD_COPIES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
++        Some(mb) => {
++            tracing::info!(mb, "title memory copies: at most this many MB in the card's memory (LARP_CARD_COPIES_MB)");
++            mb << 20
++        }
++        None => CARD_MOST,
++    })
++}
++
+ /// Bytes alive of copies' card sides, and of their "before" twins.
+ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
+@@ -311,6 +325,16 @@ pub(crate) fn card_stats() -> [u64; 10] {
+     out
+ }
+ 
++/// Megabytes of mapped windows alive, of copies' card sides and of their
++/// "before" twins (the card memory summary).
++pub(crate) fn copies_mb() -> [u64; 3] {
++    [
++        MAPPED[0].load(Ordering::Relaxed) >> 20,
++        CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
++        CARD_BYTES[1].load(Ordering::Relaxed) >> 20,
++    ]
++}
++
+ /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
+ /// for each 64 KiB piece (a copy that does not start on a piece boundary
+ /// has one piece more).
+@@ -323,7 +347,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+ /// and below 1 GiB (the compare counts in 32 bits), and the
+ /// host has what it takes (`Host::card_ready`).
+ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+-    let (least, most) = (CARD_LEAST, CARD_MOST);
++    let (least, most) = (CARD_LEAST, card_most());
+     if size < least || size >= 1 << 30 {
+         return None;
+     }
+@@ -373,6 +397,22 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+ /// has room by the layer's budget, as for title buffers (`card_for`).
+ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+ 
++/// [`WINDOW_MAPPED_MOST`], or `LARP_CARD_WINDOWS_MB` where set (0 keeps
++/// every window in the PC's memory): on a 6 GB card the mapped windows
++/// took some 0.9-1.0 GB of a 5 GB budget the run then passed by 0.3-0.6 GB,
++/// while the card waited on nothing (0.3 ms a frame) and the CPU set the
++/// pace. The windows over the number are read by shaders over the bus.
++fn window_mapped_most() -> u64 {
++    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MOST.get_or_init(|| match std::env::var("LARP_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
++        Some(mb) => {
++            tracing::info!(mb, "windows outside buffers: at most this many MB mapped in the card's memory (LARP_CARD_WINDOWS_MB)");
++            mb << 20
++        }
++        None => WINDOW_MAPPED_MOST,
++    })
++}
++
+ /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
+ /// windows left in the PC's memory for room, and declarations of shader
+ /// writes to them (each makes the CPU read the copy over the bus).
+@@ -435,7 +475,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
+ fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
+     let host = host()?;
+     let room = crate::cardmem::may_place(size);
+-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
++    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
+         if room {
+             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+         }
+@@ -6161,12 +6201,12 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
+ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
+     let (start, len) = copy.span();
+     let replacement = if copy.window {
+-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
++        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_most() {
+             return false;
+         }
+         window_mirror(start, len, true)
+     } else {
+-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
++        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
+             return false;
+         }
+         mirrored(start, len, true)
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 41cb1a1..15c44ac 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -1187,15 +1187,37 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
+         match *run {
+             (0, _) | (_, 0) => {}
+             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+-            _ => {
++            (w, h) => {
++                let (ui_w, ui_h) = ui_plane_for(w, h);
+                 write(block, 0x638, Kind::Bool, 1.0);
+-                write(block, 0x63C, Kind::U32, 3840.0);
+-                write(block, 0x640, Kind::U32, 2160.0);
++                write(block, 0x63C, Kind::U32, f64::from(ui_w));
++                write(block, 0x640, Kind::U32, f64::from(ui_h));
+             }
+         }
+     }
+ }
+ 
++/// The UI plane's size for a run at `w` x `h`: 3840x2160, or, with
++/// `LARP_UI_PLANE=output`, the output's own size where the title lists it
++/// (a 1080p run then draws its interface at 1080p: two 4K targets less in
++/// the card's memory and no 4K-to-1080p stretch at each present). Sizes the
++/// title does not list keep 3840x2160, which `larp-ultrawide` maps from.
++fn ui_plane_for(w: u32, h: u32) -> (u32, u32) {
++    static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let native = *NATIVE.get_or_init(|| {
++        let on = std::env::var("LARP_UI_PLANE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("output"));
++        if on {
++            println!("ui layout      the UI plane at the output's size where the title lists it (LARP_UI_PLANE=output)");
++        }
++        on
++    });
++    if native && larp_game::settings::title_lists(w, h) && w < 3840 {
++        (w, h)
++    } else {
++        (3840, 2160)
++    }
++}
++
+ /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
+ /// build: counted.
+ ///
